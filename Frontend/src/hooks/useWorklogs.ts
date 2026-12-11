@@ -347,8 +347,11 @@ export function useWorklogs() {
 
   async function handleApprove(id: string) {
     try {
-      await api.approveWorkEntry(id);
+      const approved = await api.approveWorkEntry(id);
       await loadWorkLogs();
+      if (approved?.warnings?.length) {
+        alert(`${t('Approved, but check this entry')}:\n\n${approved.warnings.join('\n')}`);
+      }
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to approve');
     }
@@ -427,10 +430,12 @@ export function useWorklogs() {
     if (!confirm(confirmMsg)) return;
     try {
       let approvedCount = 0;
+      let warned = 0;
       const errors: string[] = [];
       for (const id of approvableIds) {
         try {
-          await api.approveWorkEntry(id);
+          const approved = await api.approveWorkEntry(id);
+          if (approved?.warnings?.length) warned++;
           approvedCount++;
         } catch (err) {
           errors.push(err instanceof Error ? err.message : 'Unknown error');
@@ -439,6 +444,9 @@ export function useWorklogs() {
       setSelectedIds(new Set());
       await loadWorkLogs();
       if (errors.length > 0) alert(`Approved ${approvedCount}. ${errors.length} failed.`);
+      if (warned > 0) {
+        alert(`${warned} ${t('approved entries bill or pay €0. Check the hours, the service and the rates.')}`);
+      }
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to approve some work logs');
     }

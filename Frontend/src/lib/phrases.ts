@@ -13,6 +13,10 @@ export type PhraseTable = Record<string, string>;
 
 /** English is the key space, so it needs no table of its own. */
 const nl: PhraseTable = {
+    // Approval warnings
+    'Approved, but check this entry': 'Goedgekeurd, maar controleer deze registratie',
+    'approved entries bill or pay €0. Check the hours, the service and the rates.': 'goedgekeurde registraties leveren €0 op of betalen €0 uit. Controleer de uren, de dienst en de tarieven.',
+
     // Pagination
     'of': 'van',
 
@@ -1007,6 +1011,10 @@ const nl: PhraseTable = {
 };
 
 const ar: PhraseTable = {
+    // Approval warnings
+    'Approved, but check this entry': 'تمت الموافقة، لكن تحقق من هذا السجل',
+    'approved entries bill or pay €0. Check the hours, the service and the rates.': 'سجلات تمت الموافقة عليها تُفوتر أو تُدفع بقيمة €0. تحقق من الساعات والخدمة والأسعار.',
+
     // Pagination
     'of': 'من',
 
@@ -2110,6 +2118,10 @@ const ar: PhraseTable = {
 };
 
 const ru: PhraseTable = {
+    // Approval warnings
+    'Approved, but check this entry': 'Одобрено, но проверьте эту запись',
+    'approved entries bill or pay €0. Check the hours, the service and the rates.': 'одобренных записей выставляются или оплачиваются на €0. Проверьте часы, услугу и тарифы.',
+
     // Pagination
     'of': 'из',
 
@@ -3213,6 +3225,10 @@ const ru: PhraseTable = {
 };
 
 const uk: PhraseTable = {
+    // Approval warnings
+    'Approved, but check this entry': 'Схвалено, але перевірте цей запис',
+    'approved entries bill or pay €0. Check the hours, the service and the rates.': 'схвалених записів виставляються або оплачуються на €0. Перевірте години, послугу й тарифи.',
+
     // Pagination
     'of': 'з',
 

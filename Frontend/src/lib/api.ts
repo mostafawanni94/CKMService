@@ -160,7 +160,8 @@ class ApiClient {
     }
 
     async approveWorkEntry(id: string, data?: { adjusted_hours?: number; admin_notes?: string }) {
-        return this.request<WorkEntry>(`/worklogs/entries/${id}/approve/`, {
+        // `warnings` lists anything that makes the entry bill or pay €0.
+        return this.request<WorkEntry & { warnings?: string[] }>(`/worklogs/entries/${id}/approve/`, {
             method: 'POST',
             body: data as unknown as Record<string, unknown>
         });

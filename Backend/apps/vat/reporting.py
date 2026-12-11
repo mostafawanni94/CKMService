@@ -95,7 +95,7 @@ def revenue(start, end):
 
 
 def costs(start, end):
-    """Supplier invoices, agency invoices and expenses, net of VAT."""
+    """Supplier invoices, agency invoices, expenses and staff wages, net of VAT."""
     from apps.expenses.models import Expense
     from apps.invoices.models import AgencyInvoice, IncomingInvoice
 
@@ -118,16 +118,32 @@ def costs(start, end):
                 vat=Coalesce(Sum('vat_amount'), ZERO),
                 count=Count('id'))
 
+    # CKM's own staff. Wages are booked in the period the payslip belongs to.
+    # Gross pay is what the work cost; employer charges are handled by the
+    # external payroll provider and are not in this system.
+    payroll = _payroll_in(start, end).aggregate(
+        gross=Coalesce(Sum('gross_pay'), ZERO), count=Count('id'))
+
     agency_net = agency['net'] + agency['surcharges']
     return {
+        'payroll_gross': payroll['gross'], 'payroll_count': payroll['count'],
         'supplier_net': supplier['net'], 'supplier_vat': supplier['vat'],
         'supplier_count': supplier['count'],
         'agency_net': agency_net, 'agency_vat': agency['vat'],
         'agency_count': agency['count'],
         'expense_net': expense['net'], 'expense_vat': expense['vat'],
         'expense_count': expense['count'],
-        'total_net': supplier['net'] + agency_net + expense['net'],
+        'total_net': supplier['net'] + agency_net + expense['net'] + payroll['gross'],
     }
+
+
+def _payroll_in(start, end):
+    from apps.hr.models import Payslip
+    return Payslip.objects.filter(
+        is_deleted=False,
+        period__is_deleted=False,
+        period__end_date__gte=start, period__end_date__lte=end,
+    )
 
 
 def receivables(as_of=None):
@@ -224,12 +240,36 @@ def monthly_series(year):
         .values_list('month').annotate(total=Coalesce(Sum('amount_excl_vat'), ZERO))
         .values_list('month', 'total'))
 
+    # The same cost sources as `costs`, so the chart and the totals agree.
+    from apps.invoices.models import AgencyInvoice, IncomingInvoice
+    from collections import defaultdict
+    other_costs = defaultdict(lambda: Decimal('0.00'))
+    for month, total in (
+            IncomingInvoice.objects.filter(is_deleted=False, invoice_date__year=year)
+            .annotate(month=TruncMonth('invoice_date'))
+            .values_list('month').annotate(total=Coalesce(Sum('subtotal'), ZERO))
+            .values_list('month', 'total')):
+        other_costs[month] += total
+    for month, total in (
+            AgencyInvoice.objects.filter(is_deleted=False, issue_date__year=year)
+            .annotate(month=TruncMonth('issue_date'))
+            .values_list('month')
+            .annotate(total=Coalesce(Sum(F('subtotal') + F('total_surcharges')), ZERO))
+            .values_list('month', 'total')):
+        other_costs[month] += total
+    for month, total in (
+            _payroll_in(date(year, 1, 1), date(year, 12, 31))
+            .annotate(month=TruncMonth('period__end_date'))
+            .values_list('month').annotate(total=Coalesce(Sum('gross_pay'), ZERO))
+            .values_list('month', 'total')):
+        other_costs[month] += total
+
     series = []
     for month in range(1, 13):
         key = date(year, month, 1)
         earned = revenue_by_month.get(key, Decimal('0.00')) + \
             credits_by_month.get(key, Decimal('0.00'))
-        spent = costs_by_month.get(key, Decimal('0.00'))
+        spent = costs_by_month.get(key, Decimal('0.00')) + other_costs[key]
         series.append({
             'month': month,
             'label': key.strftime('%b'),

@@ -139,6 +139,12 @@ what caused it — a work entry, a payslip, an expense — so approval, payroll 
 the backfill command can all be re-run without paying anyone twice. A partial
 unique constraint enforces it in the database too.
 
+Paying a payslip posts net pay as a payout and any deduction that is not an
+advance repayment (`deductions - advance_deductions`) as a deduction, so the
+wallet reaches zero after payroll. `advance_deductions` is filled when the
+payslip is generated, from advances not yet recovered. Payroll generation adds
+late-approved hours to an employee's unpaid payslip for the period.
+
 ### Money lives in `WorkEntry`
 
 `apps/worklogs/models.py` decides what a customer is billed and what an employee
@@ -153,6 +159,19 @@ is paid, with minute-level, highest-surcharge-wins arithmetic:
 
 **Changing any of these requires a test.** See
 `apps/worklogs/tests/test_calculations.py`.
+
+Approval freezes the rates. When an entry becomes `approved`, `save()` stores
+`customer_rate_snapshot` and `employee_rate_snapshot` — the rates in force on
+the **work date** (a closed history row covering that date wins, otherwise the
+live rate). `get_service_rate()` and `get_employee_rate()` return the snapshot
+when there is one, so wallet, payslip and invoice all price the same hours the
+same way, however the rates change later. A missing rate (0) is not frozen.
+Rejecting releases the snapshots. See `apps/worklogs/tests/test_hours_pay_flow.py`.
+
+Approved work is locked: only an admin may change it, and nobody may change or
+reject work that is on a live invoice or a payslip. Agency workers
+(`WorkEntry.agency` set) are paid through the agency invoice only — never the
+wallet or payroll.
 
 `billing_week_year` / `billing_week_number` are derived in `save()` and invoice
 generation filters on them — an entry without them is invisible to invoicing.

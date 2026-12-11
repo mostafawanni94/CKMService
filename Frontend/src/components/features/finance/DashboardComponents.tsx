@@ -46,7 +46,7 @@ export function HeadlineCards({ revenue, costs, margin }: {
                 value={euro(costs.total_net)}
                 icon={<ArrowDownRight size={20} color={colors.danger} />}
                 color={colors.dangerDark}
-                subtitle={`Inkoop ${euro(costs.supplier_net)} · Uitzend ${euro(costs.agency_net)} · Overig ${euro(costs.expense_net)}`}
+                subtitle={`Lonen ${euro(costs.payroll_gross)} · Inkoop ${euro(costs.supplier_net)} · Uitzend ${euro(costs.agency_net)} · Overig ${euro(costs.expense_net)}`}
             />
             <StatCard
                 label={t('Brutomarge')}

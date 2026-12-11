@@ -83,12 +83,12 @@ class PayslipSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'period', 'period_name', 'employee', 'employee_name',
             'total_hours', 'base_pay', 'surcharge_pay', 'allowance_pay',
-            'deductions', 'gross_pay', 'net_pay', 'status', 'notes',
+            'deductions', 'advance_deductions', 'gross_pay', 'net_pay', 'status', 'notes',
             'lines', 'created_at', 'updated_at',
         ]
         read_only_fields = [
             'total_hours', 'base_pay', 'surcharge_pay', 'allowance_pay',
-            'gross_pay', 'net_pay',
+            'advance_deductions', 'gross_pay', 'net_pay',
         ]
 
 

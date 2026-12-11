@@ -577,7 +577,30 @@ class WorkEntryCreateSerializer(serializers.ModelSerializer):
             'actual_end_datetime': {'required': False, 'allow_null': True},
         }
     
+    # The only statuses an employee may give their own entry. Approval and
+    # rejection go through the approve/reject actions, never a plain write.
+    EMPLOYEE_SETTABLE_STATUSES = {
+        WorkEntry.Status.PLANNED, WorkEntry.Status.CONFIRMED,
+        WorkEntry.Status.IN_PROGRESS, WorkEntry.Status.DRAFT,
+        WorkEntry.Status.PENDING, WorkEntry.Status.SUBMITTED,
+    }
+
+    def _check_employee_limits(self, data):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user is None or not user.is_authenticated or user.is_back_office:
+            return
+        new_status = data.get('status')
+        if new_status and new_status not in self.EMPLOYEE_SETTABLE_STATUSES:
+            raise serializers.ValidationError(
+                {'status': 'Only the office can approve, reject or cancel work.'})
+        employee = data.get('employee')
+        if employee is not None and employee.user_id != user.id:
+            raise serializers.ValidationError(
+                {'employee': 'You can only record your own work.'})
+
     def validate(self, data):
+        self._check_employee_limits(data)
         # Validate that end time is after start time if both are provided
         start = data.get('actual_start_datetime')
         end = data.get('actual_end_datetime')

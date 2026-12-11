@@ -420,11 +420,15 @@ class CreditNoteTests(BillingSetup):
         self.assertEqual(self.invoice.net_of_credits, Decimal('0.00'))
 
     def test_the_credit_reaches_the_vat_return(self):
-        create_credit_note(self.invoice, reason='Cancelled after issue, in full.',
-                           actor=self.user)
+        note = create_credit_note(self.invoice, reason='Cancelled after issue, in full.',
+                                  actor=self.user)
         from apps.vat.returns import calculate_return
-        result = calculate_return(VatPeriod.for_date(date(2026, 8, 17)))
-        self.assertEqual(result['box_5a'], Decimal('0.00'))
+        # The credit is dated the day it is made, which may be a later quarter
+        # than the invoice; across the periods involved the VAT nets to zero.
+        periods = {VatPeriod.for_date(self.invoice.issue_date).pk: None,
+                   VatPeriod.for_date(note.issue_date or date.today()).pk: None}
+        total = sum(calculate_return(VatPeriod.objects.get(pk=pk))['box_5a'] for pk in periods)
+        self.assertEqual(total, Decimal('0.00'))
 
     def test_a_partial_credit_leaves_the_invoice_standing(self):
         self.work(7)

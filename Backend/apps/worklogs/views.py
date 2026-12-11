@@ -126,6 +126,13 @@ class ShiftViewSet(viewsets.ModelViewSet):
         shift = self.get_object()
         try:
             work_log = shift.approve(request.user)
+            if work_log is not None:
+                # The approved shift becomes approved work: pay it like any other.
+                from apps.wallet.services import credit_work_entry
+                try:
+                    credit_work_entry(work_log, actor=request.user)
+                except Exception:
+                    logger.exception('Failed to credit wallet for shift %s', shift.id)
             return Response({
                 'shift': ShiftSerializer(shift).data,
                 'work_log_id': str(work_log.id) if work_log else None
@@ -175,8 +182,8 @@ class WorkEntryViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         
-        # Admin sees all, employees see their own
-        if user.is_admin:
+        # Back office (admin, finance, operations) sees all; employees their own
+        if user.is_back_office:
             queryset = self.queryset
         else:
             queryset = self.queryset.filter(employee__user=user)
@@ -332,12 +339,78 @@ class WorkEntryViewSet(viewsets.ModelViewSet):
             return [IsAdmin()]
         return [permissions.IsAuthenticated()]
     
+    # Statuses an employee may still change their own entry in. Once it is
+    # submitted for approval or approved, only the back office may touch it.
+    EMPLOYEE_EDITABLE = {
+        WorkEntry.Status.PLANNED, WorkEntry.Status.CONFIRMED,
+        WorkEntry.Status.IN_PROGRESS, WorkEntry.Status.DRAFT,
+        WorkEntry.Status.REJECTED,
+    }
+
+    def _write_refusal(self, entry):
+        """Why this user may not change or delete this entry, or None."""
+        user = self.request.user
+        if entry.is_invoiced:
+            return ('This work is already on an invoice. Correct it with a '
+                    'credit note first.')
+        if entry.is_on_payslip:
+            return 'This work is already on a payslip and can no longer be changed.'
+        if user.is_admin:
+            return None
+        if entry.status == WorkEntry.Status.APPROVED:
+            return 'Approved work can only be changed by an admin.'
+        if user.is_operations:
+            return None
+        if user.is_back_office:  # finance reads work entries but does not edit them
+            return 'Your role can view work entries but not change them.'
+        if entry.status not in self.EMPLOYEE_EDITABLE:
+            return 'This entry has been submitted and can no longer be changed.'
+        return None
+
     def create(self, request, *args, **kwargs):
         """Create a work entry."""
         return super().create(request, *args, **kwargs)
-    
+
+    def perform_create(self, serializer):
+        entry = serializer.save()
+        # An entry entered as already approved is paid like any other approval.
+        if entry.status == WorkEntry.Status.APPROVED:
+            if entry.approved_by_id is None:
+                entry.approved_by = self.request.user
+                entry.approved_at = timezone.now()
+                entry.save(update_fields=['approved_by', 'approved_at', 'updated_at'])
+            self._create_wallet_earning(entry)
+
+    def update(self, request, *args, **kwargs):
+        refusal = self._write_refusal(self.get_object())
+        if refusal:
+            return Response({'error': refusal}, status=status.HTTP_403_FORBIDDEN)
+        return super().update(request, *args, **kwargs)
+
+    def perform_update(self, serializer):
+        before = serializer.instance
+        old_date = before.work_date
+        was_approved = before.status == WorkEntry.Status.APPROVED
+        entry = serializer.save()
+        if entry.status == WorkEntry.Status.APPROVED:
+            if entry.work_date != old_date:
+                # Moved to another day: take that day's rates.
+                entry.freeze_rates(refreeze=True)
+                entry.save(update_fields=['customer_rate_snapshot',
+                                          'employee_rate_snapshot', 'updated_at'])
+            # Changed hours change the pay; the wallet follows.
+            self._create_wallet_earning(entry)
+        elif was_approved:
+            self._reverse_wallet_earning(entry, self.request.user)
+
     def destroy(self, request, *args, **kwargs):
         """Delete a work entry."""
+        entry = self.get_object()
+        refusal = self._write_refusal(entry)
+        if refusal:
+            return Response({'error': refusal}, status=status.HTTP_403_FORBIDDEN)
+        if entry.status == WorkEntry.Status.APPROVED:
+            self._reverse_wallet_earning(entry, request.user)
         return super().destroy(request, *args, **kwargs)
     
     @action(detail=False, methods=['get'])
@@ -625,7 +698,10 @@ class WorkEntryViewSet(viewsets.ModelViewSet):
         self._notify_employee(entry, 'approved', 
             f"Your work entry for {entry.work_date} has been approved!")
         
-        return Response(WorkEntryDetailSerializer(entry).data)
+        data = WorkEntryDetailSerializer(entry).data
+        # Approval is not blocked, but work that bills or pays €0 is said out loud.
+        data['warnings'] = entry.pricing_warnings()
+        return Response(data)
     
     @action(detail=True, methods=['post'], permission_classes=[IsAdmin])
     def reject(self, request, pk=None):
@@ -636,6 +712,14 @@ class WorkEntryViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Already rejected'}, status=status.HTTP_400_BAD_REQUEST)
         if entry.status == 'cancelled':
             return Response({'error': 'Cannot reject cancelled entries'}, status=status.HTTP_400_BAD_REQUEST)
+        if entry.is_invoiced:
+            return Response({'error': 'This work is already on an invoice. Credit the '
+                                      'invoice first, then reject the hours.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if entry.is_on_payslip:
+            return Response({'error': 'This work is already on a payslip and can no '
+                                      'longer be rejected.'},
+                            status=status.HTTP_400_BAD_REQUEST)
         
         serializer = WorkEntryRejectionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -673,7 +757,8 @@ class WorkEntryViewSet(viewsets.ModelViewSet):
             from apps.notifications.models import Notification
             from apps.employees.models import User
             
-            for admin in User.objects.filter(is_staff=True, is_active=True):
+            # Dashboard admins are a role, not Django staff users.
+            for admin in User.objects.filter(role=User.Role.ADMIN, is_active=True):
                 Notification.objects.create(
                     recipient=admin,
                     notification_type=Notification.Type.WORKLOG_SUBMITTED,

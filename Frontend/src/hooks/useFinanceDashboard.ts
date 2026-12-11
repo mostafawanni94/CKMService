@@ -24,10 +24,12 @@ export interface CostBlock {
     supplier_net: string;
     agency_net: string;
     expense_net: string;
+    payroll_gross: string;
     total_net: string;
     supplier_count: number;
     agency_count: number;
     expense_count: number;
+    payroll_count: number;
 }
 
 export interface Receivables {
