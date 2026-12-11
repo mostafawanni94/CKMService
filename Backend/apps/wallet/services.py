@@ -93,6 +93,10 @@ def credit_work_entry(entry, actor=None):
     """
     if entry.employee_id is None:
         return None
+    if entry.agency_id is not None:
+        # An agency worker is paid by their agency, which CKM pays through the
+        # agency invoice. Crediting the wallet too would pay the hours twice.
+        return None
 
     amount = entry.calculated_employee_payment or Decimal('0.00')
     if amount <= 0:
@@ -102,7 +106,7 @@ def credit_work_entry(entry, actor=None):
         return None
 
     project = entry.project.name if entry.project else 'Werk'
-    return post(
+    movement = post(
         entry.employee,
         amount=amount,
         transaction_type=WalletTransaction.Type.EARNING,
@@ -111,6 +115,29 @@ def credit_work_entry(entry, actor=None):
         reference_id=entry.pk,
         actor=actor,
     )
+    _cancel_reversal(entry, actor)
+    return movement
+
+
+def _cancel_reversal(entry, actor=None):
+    """
+    Re-approving an entry whose approval was withdrawn earlier.
+
+    The earning is keyed on the entry, so it is not posted a second time; the
+    earlier reversal has to stop counting, or the work stays unpaid. The
+    reversal movement is kept for the history and set to zero, the same way
+    any keyed movement is corrected in this ledger.
+    """
+    reversal = WalletTransaction.objects.filter(
+        wallet__employee_id=entry.employee_id,
+        reference_type='workentry_reversal', reference_id=entry.pk,
+        transaction_type=WalletTransaction.Type.ADJUSTMENT,
+    ).exclude(amount=0).first()
+    if reversal is not None:
+        post(entry.employee, amount=Decimal('0.00'),
+             transaction_type=WalletTransaction.Type.ADJUSTMENT,
+             description=f'Correctie ingetrokken: opnieuw goedgekeurd ({entry.work_date})',
+             reference_type='workentry_reversal', reference_id=entry.pk, actor=actor)
 
 
 @db_transaction.atomic
@@ -132,7 +159,7 @@ def credit_work_entries(entries, actor=None):
     priced, skipped = {}, 0
 
     for entry in entries:
-        if entry.employee_id is None:
+        if entry.employee_id is None or entry.agency_id is not None:
             skipped += 1
             continue
         amount = entry.calculated_employee_payment or Decimal('0.00')
@@ -190,6 +217,13 @@ def credit_work_entries(entries, actor=None):
     if corrected:
         WalletTransaction.objects.bulk_update(corrected, ['amount'], batch_size=500)
 
+    # Entries re-approved after a withdrawal: their reversal stops counting.
+    WalletTransaction.objects.filter(
+        wallet__in=wallets.values(), reference_type='workentry_reversal',
+        reference_id__in=list(priced),
+        transaction_type=WalletTransaction.Type.ADJUSTMENT,
+    ).exclude(amount=0).update(amount=Decimal('0.00'))
+
     for wallet in wallets.values():
         balance = wallet.recalculate_balance()
         WalletTransaction.objects.filter(
@@ -230,9 +264,27 @@ def settle_payslip(payslip, actor=None):
     """
     A payslip pays out what the wallet has been accruing.
 
-    Posted as a single negative movement referencing the payslip, so the wallet
-    shows what is still owed rather than growing forever.
+    Net pay is posted as a payout and withholdings as a deduction, both keyed
+    on the payslip, so after payroll the wallet holds only what is genuinely
+    still owed.
     """
+    # Deductions other than advance repayments (withholdings, housing, fines)
+    # never reach the employee either. Book them out of the wallet, or they
+    # stay there as money "still owed" forever. Advances were already debited
+    # when they were paid, so that part is not booked again.
+    withheld = (payslip.deductions or Decimal('0.00')) - (
+        payslip.advance_deductions or Decimal('0.00'))
+    if withheld > 0:
+        post(
+            payslip.employee,
+            amount=-withheld,
+            transaction_type=WalletTransaction.Type.DEDUCTION,
+            description=f'Inhoudingen loonstrook {payslip.period}',
+            reference_type='payslip_deduction',
+            reference_id=payslip.pk,
+            actor=actor,
+        )
+
     amount = payslip.net_pay or Decimal('0.00')
     if amount <= 0:
         return None

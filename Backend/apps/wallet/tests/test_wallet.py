@@ -59,11 +59,12 @@ class EarningTests(WalletSetup):
     def test_an_edited_entry_corrects_rather_than_duplicates(self):
         entry = self.work()
         credit_work_entry(entry)
-        self.employee.hourly_rate = Decimal('18.00')
-        self.employee.save()
+        # The hours are corrected after approval: 9h at €16.
+        entry.admin_adjusted_hours = Decimal('9.00')
+        entry.save()
         credit_work_entry(entry)
         self.assertEqual(WalletTransaction.objects.count(), 1)
-        self.assertEqual(wallet_for(self.employee).balance, Decimal('135.00'))
+        self.assertEqual(wallet_for(self.employee).balance, Decimal('144.00'))
 
     def test_an_employee_without_a_rate_is_not_credited_zero_silently(self):
         employee = make_employee(hourly_rate=Decimal('0.00'))

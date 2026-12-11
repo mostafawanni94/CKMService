@@ -183,9 +183,10 @@ class PayrollPeriodViewSet(viewsets.ModelViewSet):
         """
         Build payslips for this period from approved work entries.
 
-        Idempotent: an employee who already has a payslip in this period is
-        skipped rather than duplicated, and a work entry already carried by a
-        payslip line is never counted twice.
+        Idempotent: a work entry already carried by a payslip line is never
+        counted twice. Hours approved after an earlier run are added to the
+        employee's unpaid payslip for the period instead of being skipped.
+        Agency workers are left out: their agency invoice pays for the hours.
         """
         from apps.worklogs.models import WorkEntry
 
@@ -201,8 +202,11 @@ class PayrollPeriodViewSet(viewsets.ModelViewSet):
                 status=WorkEntry.Status.APPROVED,
                 work_date__gte=period.start_date,
                 work_date__lte=period.end_date,
+                # Agency workers are paid by their agency through the agency
+                # invoice, never through CKM's own payroll.
+                agency__isnull=True,
             )
-            .exclude(payslip_lines__isnull=False)
+            .exclude(payslip_lines__payslip__is_deleted=False)
             .select_related('employee', 'project', 'service')
             .order_by('employee_id', 'work_date')
         )
@@ -213,20 +217,22 @@ class PayrollPeriodViewSet(viewsets.ModelViewSet):
                 continue
             by_employee.setdefault(entry.employee_id, []).append(entry)
 
-        created, skipped = [], []
+        created, extended = [], []
         with transaction.atomic():
             for employee_id, employee_entries in by_employee.items():
-                if Payslip.objects.filter(
+                payslip = Payslip.objects.filter(
                     period=period, employee_id=employee_id, is_deleted=False
-                ).exists():
-                    skipped.append(str(employee_id))
+                ).first()
+                if payslip is not None and payslip.status == Payslip.Status.PAID:
+                    # Already paid out: late hours wait for a correction run.
                     continue
-
-                payslip = Payslip.objects.create(
-                    period=period,
-                    employee_id=employee_id,
-                    created_by=request.user,
-                )
+                is_new = payslip is None
+                if is_new:
+                    payslip = Payslip.objects.create(
+                        period=period,
+                        employee_id=employee_id,
+                        created_by=request.user,
+                    )
                 lines = []
                 for entry in employee_entries:
                     breakdown = entry.get_employee_hours_breakdown()
@@ -243,16 +249,22 @@ class PayrollPeriodViewSet(viewsets.ModelViewSet):
                     ))
                 PayslipLine.objects.bulk_create(lines)
                 payslip.recalculate()
-                created.append(payslip)
+                if is_new:
+                    _apply_advance_repayment(payslip)
+                    created.append(payslip)
+                else:
+                    extended.append(payslip)
 
-            if period.status == PayrollPeriod.Status.DRAFT and created:
+            if period.status == PayrollPeriod.Status.DRAFT and (created or extended):
                 period.status = PayrollPeriod.Status.PENDING
                 period.save(update_fields=['status', 'updated_at'])
 
         return Response({
             'period': PayrollPeriodSerializer(period).data,
             'payslips_created': len(created),
-            'employees_skipped': len(skipped),
+            # Unpaid payslips that late-approved hours were added to.
+            'payslips_extended': len(extended),
+            'employees_skipped': 0,
             'payslips': PayslipListSerializer(created, many=True).data,
         }, status=status.HTTP_201_CREATED)
 
@@ -299,6 +311,34 @@ class PayrollPeriodViewSet(viewsets.ModelViewSet):
             'total_deductions': agg['deductions'] or Decimal('0.00'),
             'total_net': agg['net'] or Decimal('0.00'),
         })
+
+
+def _apply_advance_repayment(payslip):
+    """
+    Recover outstanding wallet advances from a new payslip.
+
+    An advance was paid out early and debited from the wallet; the payslip
+    deducts it from net pay. Only what is still outstanding is recovered, and
+    never more than the gross pay.
+    """
+    from apps.wallet.models import WalletTransaction
+
+    advanced = -(WalletTransaction.objects.filter(
+        wallet__employee_id=payslip.employee_id,
+        transaction_type=WalletTransaction.Type.ADVANCE,
+        status=WalletTransaction.Status.COMPLETED,
+    ).aggregate(total=Sum('amount'))['total'] or Decimal('0.00'))
+    recovered = Payslip.objects.filter(
+        employee_id=payslip.employee_id, is_deleted=False,
+    ).exclude(pk=payslip.pk).aggregate(
+        total=Sum('advance_deductions'))['total'] or Decimal('0.00')
+    outstanding = max(advanced - recovered, Decimal('0.00'))
+    repay = min(outstanding, payslip.gross_pay)
+    if repay > 0:
+        payslip.advance_deductions = repay
+        payslip.deductions = payslip.deductions + repay
+        payslip.save(update_fields=['advance_deductions', 'deductions', 'updated_at'])
+        payslip.recalculate()
 
 
 class PayslipViewSet(viewsets.ModelViewSet):

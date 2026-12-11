@@ -236,6 +236,13 @@ class Payslip(BaseModel):
         verbose_name='Deductions',
         help_text='Wallet advances repaid in this period, and any manual deductions.',
     )
+    advance_deductions = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal('0.00'),
+        verbose_name='Advance Repayments',
+        help_text='The part of the deductions that repays wallet advances. Set '
+                  'when the payslip is generated; the rest of the deductions '
+                  '(withholdings) is booked out of the wallet when it is paid.',
+    )
     gross_pay = models.DecimalField(
         max_digits=10, decimal_places=2, default=Decimal('0.00'),
         verbose_name='Gross Pay',

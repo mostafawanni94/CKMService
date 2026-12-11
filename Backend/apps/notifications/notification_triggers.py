@@ -438,7 +438,7 @@ def notify_worklog_approved(sender, instance, created, **kwargs):
             return
         
         work_date = instance.work_date.strftime('%d/%m/%Y') if instance.work_date else 'N/A'
-        hours = instance.billable_hours
+        hours = instance.calculated_hours
         
         # Create notification for employee
         Notification.objects.create(

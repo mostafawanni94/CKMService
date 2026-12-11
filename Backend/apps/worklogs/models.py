@@ -621,6 +621,32 @@ class WorkEntry(BaseModel):
         null=True,
         verbose_name="End Billing Week Number"
     )
+
+    # ==========================================================================
+    # RATES FROZEN AT APPROVAL
+    # ==========================================================================
+    # Approved work is priced at the rates that applied on the work date, not
+    # at whatever the rate is when the invoice or payroll happens to be run.
+    # Wallet, payslip and invoice all read these through get_service_rate()
+    # and get_employee_rate(), so they cannot disagree. NULL = not frozen yet,
+    # which falls back to the live rate.
+
+    customer_rate_snapshot = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        blank=True,
+        null=True,
+        verbose_name="Customer Rate at Approval",
+        help_text="Customer hourly rate for this service on the work date, frozen at approval",
+    )
+    employee_rate_snapshot = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        blank=True,
+        null=True,
+        verbose_name="Employee Rate at Approval",
+        help_text="Employee hourly rate on the work date, frozen at approval",
+    )
     
     class Meta:
         verbose_name = 'Work Entry'
@@ -805,7 +831,9 @@ class WorkEntry(BaseModel):
             raise ValueError("Cannot reject cancelled entries")
         self.status = self.Status.REJECTED
         self.rejection_reason = reason
-        self.save(update_fields=['status', 'rejection_reason', 'updated_at'])
+        self.unfreeze_rates()
+        self.save(update_fields=['status', 'rejection_reason', 'updated_at',
+                                 'customer_rate_snapshot', 'employee_rate_snapshot'])
     
     def cancel(self, reason=''):
         """Cancel the entry."""
@@ -840,6 +868,8 @@ class WorkEntry(BaseModel):
         Returns the CustomerServiceRate price if service and project/customer are set,
         otherwise returns Decimal('0').
         """
+        if self.customer_rate_snapshot is not None:
+            return self.customer_rate_snapshot
         if not self.service or not self.project:
             return Decimal('0')
         
@@ -847,6 +877,111 @@ class WorkEntry(BaseModel):
         # list, and this used to be a query per entry.
         return _service_rate(self.project.customer_id, self.service_id)
     
+    def get_employee_rate(self):
+        """The employee's hourly rate for this entry: frozen if approved, else live."""
+        if self.employee_rate_snapshot is not None:
+            return self.employee_rate_snapshot
+        if self.employee and getattr(self.employee, 'hourly_rate', None):
+            return self.employee.hourly_rate
+        return Decimal('0')
+
+    def rates_on_work_date(self):
+        """
+        (customer_rate, employee_rate) in force on the work date.
+
+        A *closed* history row (one with an end date) covering the work date
+        wins: that is a rate that has since been changed. Otherwise the live
+        rate applies — an open-ended history row should equal it anyway, and
+        rates set without writing history are still honoured. Read straight
+        from the database, never from the per-process cache, so a worker with
+        a stale cache cannot freeze a stale rate.
+        """
+        from django.db.models import Q
+        from apps.customers.models import CustomerServiceRate, CustomerServiceRateHistory
+        from apps.employees.models import EmployeeRateHistory
+
+        customer_rate = Decimal('0')
+        if self.service_id and self.project_id:
+            customer_id = self.project.customer_id
+            row = CustomerServiceRateHistory.objects.filter(
+                customer_id=customer_id, service_id=self.service_id,
+                effective_from__lte=self.work_date,
+                effective_to__isnull=False, effective_to__gte=self.work_date,
+            ).order_by('-effective_from', '-created_at').first()
+            if row is not None:
+                customer_rate = row.price
+            else:
+                live = CustomerServiceRate.objects.filter(
+                    customer_id=customer_id, service_id=self.service_id, is_active=True,
+                ).first()
+                customer_rate = live.price if live else Decimal('0')
+
+        employee_rate = Decimal('0')
+        if self.employee_id:
+            row = EmployeeRateHistory.objects.filter(
+                employee_id=self.employee_id,
+                effective_from__lte=self.work_date,
+                effective_to__isnull=False, effective_to__gte=self.work_date,
+            ).order_by('-effective_from', '-created_at').first()
+            if row is not None:
+                employee_rate = row.hourly_rate
+            else:
+                employee_rate = self.employee.hourly_rate or Decimal('0')
+
+        return customer_rate, employee_rate
+
+    def freeze_rates(self, refreeze=False):
+        """
+        Fix the rates on this entry. Called when it becomes approved.
+
+        A missing rate (0) is not frozen: it stays live, so setting the rate
+        afterwards still prices the work. With `refreeze`, rates already
+        frozen are taken again (the entry moved to another day).
+        """
+        customer_rate, employee_rate = self.rates_on_work_date()
+        if refreeze or self.customer_rate_snapshot is None:
+            self.customer_rate_snapshot = customer_rate or None
+        if refreeze or self.employee_rate_snapshot is None:
+            self.employee_rate_snapshot = employee_rate or None
+
+    def unfreeze_rates(self):
+        """Release the rates when an approval is withdrawn."""
+        self.customer_rate_snapshot = None
+        self.employee_rate_snapshot = None
+
+    def pricing_warnings(self):
+        """What would make this entry bill or pay nothing. Empty when all is set."""
+        warnings = []
+        if self.calculated_hours == 0:
+            warnings.append('This entry has 0 hours.')
+        if not self.service_id:
+            warnings.append('No service is set, so the customer cannot be billed for it.')
+        elif self.get_service_rate() == 0:
+            warnings.append('The customer has no rate for this service, so it bills €0.')
+        if not self.agency_id and self.get_employee_rate() == 0:
+            warnings.append('The employee has no hourly rate, so it pays €0.')
+        return warnings
+
+    @property
+    def is_invoiced(self):
+        """On a live (not deleted) invoice line of a customer or agency invoice."""
+        if self.pk is None:
+            return False
+        from apps.invoices.models import InvoiceLine, AgencyInvoiceLine
+        # A fully credited invoice is cancelled; its work may be corrected again.
+        if InvoiceLine.objects.filter(work_entry_id=self.pk, is_deleted=False,
+                                      invoice__is_deleted=False).exclude(
+                invoice__status='cancelled').exists():
+            return True
+        return AgencyInvoiceLine.objects.filter(
+            work_entry_id=self.pk, is_deleted=False, invoice__is_deleted=False).exists()
+
+    @property
+    def is_on_payslip(self):
+        if self.pk is None:
+            return False
+        return self.payslip_lines.filter(payslip__is_deleted=False).exists()
+
     def get_applicable_surcharges(self):
         """Detect which surcharges apply to this work entry based on time/date.
         
@@ -1400,9 +1535,7 @@ class WorkEntry(BaseModel):
             return Decimal('0')
         
         # Get employee's hourly rate - WorkEntry.employee is EmployeeProfile directly
-        employee_rate = Decimal('0')
-        if self.employee and hasattr(self.employee, 'hourly_rate'):
-            employee_rate = self.employee.hourly_rate or Decimal('0')
+        employee_rate = self.get_employee_rate()
         
         if employee_rate == 0:
             return Decimal('0')
@@ -1509,10 +1642,9 @@ class WorkEntry(BaseModel):
         breakdown = self.get_hours_breakdown_detailed()
         
         # Get employee's hourly rate - WorkEntry.employee is EmployeeProfile directly
-        employee_rate = Decimal('0')
+        employee_rate = self.get_employee_rate()
         receives_surcharges = False
-        if self.employee and hasattr(self.employee, 'hourly_rate'):
-            employee_rate = self.employee.hourly_rate or Decimal('0')
+        if self.employee:
             receives_surcharges = self.employee.receives_surcharges or False
         
         result = {
@@ -1569,6 +1701,15 @@ class WorkEntry(BaseModel):
         # otherwise have their whole history re-billed to the new one.
         if self.agency_id is None and self.employee_id and self.work_date:
             self.agency = self._resolve_agency()
+
+        # Approved work keeps the rates of its work date from here on.
+        if self.status == self.Status.APPROVED and (
+                self.customer_rate_snapshot is None or self.employee_rate_snapshot is None):
+            self.freeze_rates()
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None:
+                kwargs['update_fields'] = list(set(update_fields) | {
+                    'customer_rate_snapshot', 'employee_rate_snapshot'})
 
         super().save(*args, **kwargs)
 
